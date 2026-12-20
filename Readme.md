@@ -14,6 +14,8 @@ part of `CAN_information/Ami_Rocks-e.dbc` (branch `main`).
 
 ## Files
 
+All traces are in the folder `can-traces/`.
+
 | File | Duration | Frames | Content |
 |---|---|---|---|
 | `2026-12-16_19-55-47_charging.trc` | 99.6 min | 3 039 564 | AC charging, SoC 63 → 100 %. ~1.4–1.6 kW (25–29 A) up to ~91 %, then ~0.7 kW (12.7 A), end of charge at 58.2 V |
