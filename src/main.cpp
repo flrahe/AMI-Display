@@ -18,6 +18,7 @@
 #include <SD.h>
 #include <time.h>
 #include <esp_sntp.h>
+#include <lwip/netdb.h>
 #include <ESP32-TWAI-CAN.hpp>
 #include <PubSubClient.h>
 #include <SPIFFS.h>
@@ -37,6 +38,8 @@
 #define MQTT_BASE_TOPIC "ami"     // MQTT topics: <base>/state, <base>/evcc/...
 #define BLE_NAME "AMI-Display"
 #define PAIRING_HOLD_MS 2000     // long press to open the BLE pairing window
+#define SD_BOOT_TRIES 3          // attempts to find the SD card at boot
+#define SD_RETRY_MS 60000        // pause after a failed SD access, every attempt blocks the loop
 #define RANGE_STEPS 21          // range table points: soc 0, 5, ... 100 %
 #define RANGE_LEARN_RATE 0.05f  // share of the error corrected per sample
 
@@ -92,6 +95,9 @@ uint8_t canBuffer[SDpacket + 100];
 File myCanFile;
 bool store = true;
 bool got_files = false;
+bool sdAvailable = false;        // card found at boot; without it the SD is left alone until restart
+bool sdFailed = false;           // last SD access failed, wait before trying again
+unsigned long lastSdFail = 0;
 
 size_t mqttbufferPointer = 0;
 const size_t mqttPacket = 1024;
@@ -328,12 +334,16 @@ void setup()
     init_range_table(); // default, replaced by the stored table if there is one
 #ifdef LOG_SD
     init_sd(true);
-    initLogFile();
-    readState();
-    update_range(); // stored range may be outdated, e.g. after charging
+    // Without a card at boot it is not used later either: the stored state was
+    // not read, so writing it would replace the counters on the card
+    if (sdAvailable)
+    {
+        initLogFile();
+        readState();
+        update_range(); // stored range may be outdated, e.g. after charging
+    }
 #endif
 
-    MQTTclient.setServer(mqtt_server, 1883);
     MQTTclient.setBufferSize(1024);
 
     delay(1000);
@@ -661,9 +671,8 @@ void init_sd(bool startup)
 
         while (false == SD.begin(SD_SPI_CS_PIN, SPI, 25000000))
         {
-            delay(500);
             counter++;
-            if (counter > 10)
+            if (counter >= SD_BOOT_TRIES)
             {
                 canvas_error.setTextColor(RED);
                 canvas_error.println("        NOK!");
@@ -671,6 +680,7 @@ void init_sd(bool startup)
                 canvas_error.setTextColor(GREEN);
                 return;
             }
+            delay(500);
         }
 
         uint8_t cardType = SD.cardType();
@@ -685,6 +695,7 @@ void init_sd(bool startup)
             return;
         }
 
+        sdAvailable = true;
         canvas_error.println("          OK");
     }
     else
@@ -719,8 +730,14 @@ void initLogFile() {
             tm_now.tm_min,
             tm_now.tm_sec);
     myCanFile = SD.open(filename, FILE_WRITE);
-    myCanFile.println(";$FILEVERSION=1.1");
-    got_files = true;
+    got_files = myCanFile && myCanFile.println(";$FILEVERSION=1.1") > 0;
+    sdFailed = !got_files;
+    if (!got_files)
+    {
+        lastSdFail = millis();
+        Serial.println("Could not open log file!");
+        return;
+    }
     Serial.println(filename);
     Serial.flush();
 }
@@ -1413,8 +1430,31 @@ void publish_evcc()
         evccSentCharging = car_data.state.isCharging;
 }
 
+// Look up the broker here instead of passing the name to PubSubClient: the
+// Arduino lookup clears the DNS cache without locking, which crashes while the
+// time sync is waiting for its own lookup (assert in sys_untimeout).
+bool resolveBroker(IPAddress &ip)
+{
+    addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo *res = nullptr;
+    if (getaddrinfo(mqtt_server, nullptr, &hints, &res) != 0 || res == nullptr)
+        return false;
+    ip = IPAddress(((sockaddr_in *)res->ai_addr)->sin_addr.s_addr);
+    freeaddrinfo(res);
+    return true;
+}
+
 boolean reconnectMQTT()
 {
+    IPAddress ip;
+    if (!resolveBroker(ip))
+    {
+        Serial.println("MQTT: broker name not found");
+        return false;
+    }
+    MQTTclient.setServer(ip, 1883);
     if (MQTTclient.connect("ami_mqtt", mqtt_username, mqtt_password))
     {
         // Once connected, publish an announcement...
@@ -1559,12 +1599,19 @@ void write_CAN_buffer()
         if (written != bufferPointer)
         {
             closeSD();
+            sdFailed = true;
+            lastSdFail = millis();
         }
         write_sym(written == bufferPointer);
         bufferPointer = 0;
     }
     else
     {
+        if (!sdAvailable || (sdFailed && millis() - lastSdFail < SD_RETRY_MS))
+        {
+            bufferPointer = 0; // no card: drop the data instead of blocking the loop
+            return;
+        }
         init_sd(false);
         initLogFile();
         if (got_files)
