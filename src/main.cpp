@@ -24,11 +24,19 @@
 #include <FS.h>
 #include <ArduinoJson.h>
 #include "secrets.h"
+#ifdef BLE_BRIDGE
+#include <ble_bridge.h>
+#else
+#include "ble_bridge_none.h"
+#endif
 #define FORMAT_SPIFFS_IF_FAILED true
 
 #define MAX_POWER_DISP 6000.0
 #define MIN_POWER_DISP -10000.0
 #define WIFI_WAIT 3
+#define MQTT_BASE_TOPIC "ami"     // MQTT topics: <base>/state, <base>/evcc/...
+#define BLE_NAME "AMI-Display"
+#define PAIRING_HOLD_MS 2000     // long press to open the BLE pairing window
 #define RANGE_STEPS 21          // range table points: soc 0, 5, ... 100 %
 #define RANGE_LEARN_RATE 0.05f  // share of the error corrected per sample
 
@@ -71,6 +79,7 @@ M5Canvas canvas_SD_sym(&display);
 M5Canvas canvas_bus_led(&display);
 M5Canvas canvas_wifi(&display);
 M5Canvas canvas_energy(&display);
+M5Canvas canvas_ble(&display);
 
 unsigned long previousMillisDisplay = 0; // will store last time diplay was updates
 const int interval = 1 * 200;            // interval at which display will be updated
@@ -221,6 +230,9 @@ void plotEnergy(void);
 void plot_state(void);
 void plotBusOk(void);
 void plotWifi(void);
+void plotBle(void);
+bool plotBlePairing(void);
+void checkPairingButton(void);
 
 void init_gui(void);
 void write_sym(bool ok);
@@ -233,6 +245,7 @@ void listDir(fs::FS &fs, const char *dirname, uint8_t levels);
 void writeFile(fs::FS &fs, const char *path, const char *message);
 
 boolean reconnectMQTT(void);
+bool publishTopic(const char *subTopic, const char *payload, bool retain);
 void publish_evcc(void);
 void update_range(void);
 void init_range_table(void);
@@ -306,6 +319,12 @@ void setup()
 
     init_wifi(true);
 
+    bleBridge.begin(BLE_NAME, MQTT_BASE_TOPIC);
+    M5.BtnA.setHoldThresh(PAIRING_HOLD_MS);
+    M5.BtnB.setHoldThresh(PAIRING_HOLD_MS);
+    M5.BtnC.setHoldThresh(PAIRING_HOLD_MS);
+    M5.Touch.setHoldThresh(PAIRING_HOLD_MS);
+
     init_range_table(); // default, replaced by the stored table if there is one
 #ifdef LOG_SD
     init_sd(true);
@@ -328,6 +347,7 @@ void setup()
 
 long lastReconnectAttempt = 0;
 long lastMQTTMessage = 0;
+bool linkWasUp = false; // MQTT or BLE was usable in the last loop
 int8_t evccSentCharging = -1; // charging state last sent to evcc, -1 = not sent yet
 uint16_t fail_counter = 0;
 unsigned long last_can = 0;
@@ -336,6 +356,8 @@ void loop()
 {
     CanFrame rxFrame;
     unsigned long currentMillis = millis();
+
+    bleBridge.loop();
 
     // Receive next CAN frame from queue
     if (ESP32Can.readFrame(rxFrame, 10))
@@ -420,7 +442,11 @@ void loop()
             }
         }
 
+        checkPairingButton();
+
         plotWifi();
+
+        plotBle();
 
         plotBusOk();
 
@@ -430,49 +456,29 @@ void loop()
         plotEnergy();
         canvas_energy.pushSprite(215, 30);
 
-        plot_state();
+        if (!plotBlePairing())
+            plot_state();
         canvas_state.pushSprite(0, 200);
     }
 
-    if (WiFi.status() == WL_CONNECTED) {
-        // a charging state change is sent immediately, not with the next interval
-        bool chargingChanged = car_data.state.isCharging != evccSentCharging;
-        if (currentMillis - lastMQTTMessage > 15000 | lastMQTTMessage == 0 | chargingChanged)
+    if (WiFi.status() == WL_CONNECTED)
+    {
+        long now = millis();
+        if (!MQTTclient.connected())
         {
-            long now = millis();
-            if (!MQTTclient.connected())
+            if (now - lastReconnectAttempt > 5000 | lastReconnectAttempt == 0)
             {
-                if (now - lastReconnectAttempt > 5000 | lastReconnectAttempt == 0)
+                lastReconnectAttempt = now;
+                // Attempt to reconnect
+                if (reconnectMQTT())
                 {
-                    lastReconnectAttempt = now;
-                    // Attempt to reconnect
-                    if (reconnectMQTT())
-                    {
-                        lastReconnectAttempt = 0;
-                    }
+                    lastReconnectAttempt = 0;
                 }
             }
-            else
-            {
-                lastReconnectAttempt = 0;
-            }
-
-            if (lastReconnectAttempt == 0)
-            {
-                if (now - lastMQTTMessage > 15000 | lastMQTTMessage == 0 | chargingChanged)
-                {
-                    lastMQTTMessage = now;
-                    prepare_message();
-                    MQTTclient.publish("ami/state", mqttBuffer);
-                    publish_evcc();
-                }
-            }
-            else
-            {
-                lastMQTTMessage = now;
-                if (lastMQTTMessage > 10000)
-                    lastMQTTMessage -= 10000;
-            }
+        }
+        else
+        {
+            lastReconnectAttempt = 0;
         }
 
         if (currentMillis - lastMillisMQTTLoop >= mqttLoopInterval)
@@ -481,6 +487,24 @@ void loop()
             MQTTclient.loop();
         }
     }
+
+    // Send via MQTT over WiFi, or via BLE and the phone app when WiFi is not
+    // available (driving). A charging state change is sent immediately, as is
+    // everything when a link comes up.
+    bool linkUp = MQTTclient.connected() | bleBridge.ready();
+    if (linkUp)
+    {
+        long now = millis();
+        bool chargingChanged = (car_data.state.isCharging != evccSentCharging) & (now - lastMQTTMessage > 1000);
+        if ((now - lastMQTTMessage > 15000) | (lastMQTTMessage == 0) | chargingChanged | !linkWasUp)
+        {
+            lastMQTTMessage = now;
+            prepare_message();
+            publishTopic("state", mqttBuffer, false);
+            publish_evcc();
+        }
+    }
+    linkWasUp = linkUp;
 
     if (currentMillis - previousMillisStore >= storeInterval)
     {
@@ -580,13 +604,20 @@ bool shouldSleep()
 // or by power button.
 void goToSleep()
 {
-    if (MQTTclient.connected())
+    if (MQTTclient.connected() | bleBridge.ready())
     {
-        MQTTclient.publish("ami/state", mqttOffMessage);
-        MQTTclient.publish("ami/evcc/status", "A", true);
-        MQTTclient.loop();
-        delay(200);
-        MQTTclient.disconnect();
+        publishTopic("state", mqttOffMessage, false);
+        publishTopic("evcc/status", "A", true);
+        if (MQTTclient.connected())
+        {
+            MQTTclient.loop();
+            delay(200);
+            MQTTclient.disconnect();
+        }
+        else
+        {
+            delay(500); // let the BLE notifications go out
+        }
     }
     M5.Power.powerOff();
 }
@@ -1057,6 +1088,9 @@ void init_gui()
     canvas_wifi.setPaletteColor(3, RED);
     canvas_wifi.createSprite(24, 20);
 
+    canvas_ble.setColorDepth(16);
+    canvas_ble.createSprite(16, 20);
+
 #ifdef LOG_SD
     canvas_SD_sym.setColorDepth(8);
     canvas_SD_sym.setPaletteColor(1, GREEN);
@@ -1259,6 +1293,100 @@ void plotWifi()
     }
 }
 
+// Long press on the screen or a button opens (or closes) the BLE pairing window
+void checkPairingButton()
+{
+    M5.update();
+    bool hold = M5.BtnA.wasHold() | M5.BtnB.wasHold() | M5.BtnC.wasHold();
+    if (M5.Touch.getCount() > 0)
+        hold |= M5.Touch.getDetail().wasHold();
+    if (hold)
+    {
+        if (bleBridge.pairingOpen())
+            bleBridge.closePairing();
+        else
+            bleBridge.openPairing();
+    }
+}
+
+// Bluetooth symbol: grey = waiting for phone, blue = connected / pairing,
+// orange = linked but phone has no broker, green = data reaches the broker
+void plotBle()
+{
+    uint16_t color;
+    switch (bleBridge.state())
+    {
+    case BleBridge::READY:
+        color = bleBridge.phoneMqttOk() ? TFT_GREEN : TFT_ORANGE;
+        break;
+    case BleBridge::CONNECTED:
+        color = TFT_BLUE;
+        break;
+    default:
+        color = TFT_DARKGREY;
+    }
+    if (bleBridge.state() == BleBridge::OFF)
+        return; // BLE not built for this board
+    if (bleBridge.pairingOpen())
+        color = (plotnum_counter % 4 < 2) ? TFT_BLUE : TFT_BLACK;
+
+    canvas_ble.clear();
+    for (int dx = 0; dx < 2; dx++)
+    {
+        canvas_ble.drawLine(3 + dx, 6, 11 + dx, 14, color);
+        canvas_ble.drawLine(11 + dx, 14, 7 + dx, 18, color);
+        canvas_ble.drawLine(7 + dx, 18, 7 + dx, 2, color);
+        canvas_ble.drawLine(7 + dx, 2, 11 + dx, 6, color);
+        canvas_ble.drawLine(11 + dx, 6, 3 + dx, 14, color);
+    }
+    canvas_ble.pushSprite(222, 0);
+}
+
+// Pairing window, passkey or pairing result in the bottom area.
+// Returns false if there is nothing to show.
+bool plotBlePairing()
+{
+    int32_t key = bleBridge.passkey();
+    const char *result = bleBridge.pairingResult();
+    if ((key < 0) & !bleBridge.pairingOpen() & (result == nullptr))
+        return false;
+
+    canvas_state.clear();
+    canvas_state.fillRoundRect(0, 0, 320, 40, 5, BLUE);
+    canvas_state.setTextColor(WHITE);
+    canvas_state.setTextSize(1);
+    if (key >= 0)
+    {
+        canvas_state.setFont(&fonts::FreeMonoBold24pt7b);
+        canvas_state.setCursor(18, 2);
+        canvas_state.printf("PIN %06ld", (long)key);
+    }
+    else
+    {
+        canvas_state.setFont(&fonts::FreeMonoBold12pt7b);
+        canvas_state.setCursor(10, 10);
+        if (result != nullptr)
+            canvas_state.print(result);
+        else
+            canvas_state.printf("BLE pairing %lus", (unsigned long)bleBridge.pairingSecondsLeft());
+    }
+    canvas_state.setFont(&fonts::FreeMonoBold12pt7b);
+    return true;
+}
+
+// Publish below MQTT_BASE_TOPIC: directly via WiFi if the broker is connected,
+// otherwise via BLE (the phone app adds its base topic for this device)
+bool publishTopic(const char *subTopic, const char *payload, bool retain)
+{
+    if (MQTTclient.connected())
+    {
+        char topic[64];
+        snprintf(topic, sizeof(topic), "%s/%s", MQTT_BASE_TOPIC, subTopic);
+        return MQTTclient.publish(topic, payload, retain);
+    }
+    return bleBridge.publish(subTopic, payload, retain);
+}
+
 // Retained single values for evcc: the last state survives while the car is
 // parked and the M5Stack is off. Only valid values are published, so a fresh
 // boot without state file does not overwrite them with 0.
@@ -1268,20 +1396,20 @@ void publish_evcc()
     if (car_data.long_state.soc > 0)
     {
         sprintf(data, "%i", car_data.long_state.soc);
-        MQTTclient.publish("ami/evcc/soc", data, true);
+        publishTopic("evcc/soc", data, true);
     }
     if (car_data.long_state.range > 0)
     {
         sprintf(data, "%i", car_data.long_state.range);
-        MQTTclient.publish("ami/evcc/range", data, true);
+        publishTopic("evcc/range", data, true);
     }
     if (car_data.long_state.odometer > 0)
     {
         sprintf(data, "%.1f", car_data.long_state.odometer);
-        MQTTclient.publish("ami/evcc/odometer", data, true);
+        publishTopic("evcc/odometer", data, true);
     }
     // evcc charge status: C = charging, A = not charging (plugged in is unknown)
-    if (MQTTclient.publish("ami/evcc/status", car_data.state.isCharging ? "C" : "A", true))
+    if (publishTopic("evcc/status", car_data.state.isCharging ? "C" : "A", true))
         evccSentCharging = car_data.state.isCharging;
 }
 
@@ -1290,7 +1418,7 @@ boolean reconnectMQTT()
     if (MQTTclient.connect("ami_mqtt", mqtt_username, mqtt_password))
     {
         // Once connected, publish an announcement...
-        MQTTclient.publish("ami/state", "reconnected");
+        MQTTclient.publish(MQTT_BASE_TOPIC "/state", "reconnected");
     }
     return MQTTclient.connected();
 }
@@ -1372,6 +1500,8 @@ void prepare_message()
     str_len = sprintf(data, "\"rssi\": %i,", WiFi.RSSI());
     addToMessage(data, str_len);
     str_len = sprintf(data, "\"wfiok\": %i,", WiFi.status() == WL_CONNECTED);
+    addToMessage(data, str_len);
+    str_len = sprintf(data, "\"bleok\": %i,", bleBridge.ready());
     addToMessage(data, str_len);
     mqttbufferPointer--;
     addToMessage("}", 1);

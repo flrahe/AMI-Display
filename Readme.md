@@ -80,6 +80,7 @@ The wiring of the can side is straightforward:
 
 ## MQTT
 When WiFi is available, the data is published to the MQTT broker from [secrets.h](./src/secrets_example.h).
+Otherwise, for example while driving, it is sent via Bluetooth to the phone, see [Bluetooth bridge](#bluetooth-bridge). The topics are the same on both paths.
 
 ### ami/state
 A JSON message every 15 s and immediately when the charging state changes, e.g.:
@@ -87,7 +88,7 @@ A JSON message every 15 s and immediately when the charging state changes, e.g.:
 ```json
 {"soc": 85, "soctr": 0, "eBR": 5.6, "eBRtr": 0.00, "eBO": 71.4, "eBOtr": 0.00, "eBB": 66.0, "eBBtr": 0.00,
  "eCI": 62.3, "eCItr": 0.00, "odo": 4696.2, "odotr": 0.0, "rng": 58, "state": "stopped",
- "cur": 0.00, "pwr": 0, "chrgn": 0, "rdy": 0, "gear": "X", "spd": 0, "m5soc": 100, "rssi": -41, "wfiok": 1}
+ "cur": 0.00, "pwr": 0, "chrgn": 0, "rdy": 0, "gear": "X", "spd": 0, "m5soc": 100, "rssi": -41, "wfiok": 1, "bleok": 0}
 ```
 
 * `soc`, `odo`, `rng` and the energy counters (`eBR`, `eBO`, `eBB`, `eCI`, in kWh) keep their last value while the car is off. The `...tr` values are the trip values.
@@ -109,6 +110,14 @@ Single retained values, mainly for [evcc](https://evcc.io), but usable by any ot
 Because they are retained, the last values are still available while the car is parked and the M5Stack is off. Values are only published if they are valid (> 0), so a start without state file does not overwrite them. A change of the charging state is sent immediately.
 
 The car can only tell charging / not charging, not whether the cable is plugged in. Therefore `A` is reported when not charging.
+
+## Bluetooth bridge
+While driving, the phone's Wi-Fi is used by wireless Android Auto, so it cannot provide a hotspot. Instead the M5Stack sends the MQTT messages via Bluetooth Low Energy to the Android app from [ble-mqtt-bridge](https://github.com/flrahe/ble-mqtt-bridge), which publishes them over mobile data. The protocol is described in [doc/protocol.md](https://github.com/flrahe/ble-mqtt-bridge/blob/main/doc/protocol.md).
+
+* Only on the CoreS3 (ESP32-S3), enabled with `-DBLE_BRIDGE` in [platformio.ini](./platformio.ini). On the classic ESP32 WiFi and Bluetooth together do not fit into the IRAM.
+* WiFi is preferred. Bluetooth is only used while the MQTT connection over WiFi is down.
+* Pairing: press and hold the screen for 2 seconds. The bottom line shows "BLE pairing" for 60 s, then the PIN to enter on the phone. Pairing a new phone removes the old one.
+* Bluetooth symbol in the top bar: grey = waiting for the phone, blue = connecting or pairing (blinking), orange = connected but the phone has no broker connection, green = data reaches the broker.
 
 ## Remaining range while charging
 The car sends a range of 0 while charging and switching off (0 is only valid with an empty battery). In this case the range is estimated from the soc using a table with the range for every 5 % soc (0, 5, ... 100 %):
